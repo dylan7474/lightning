@@ -53,6 +53,16 @@
  *
  * Build:  make
  * Run:    ./lightning [lat lon [radius_km]]
+ *
+ * Web mode: pass --serve (optionally --port=N, --webroot=DIR) to run
+ * headless and serve a zoomable Leaflet map over HTTP instead of drawing
+ * the ncurses UI -- see the "web server mode" section below. The same
+ * strike decoder and OSM tile disk cache feed both frontends; only the
+ * presentation differs. Static assets live under webroot/ (default
+ * "webroot" relative to the cwd); tiles are fetched from OpenStreetMap
+ * and disk-cached per z/x/y on first request rather than pre-mosaiced,
+ * since the browser can pan/zoom to any tile instead of the fixed
+ * whole-world view the ncurses map draws.
  */
 
 #define _POSIX_C_SOURCE 200809L /* gmtime_r */
@@ -63,10 +73,12 @@
 #include <json-c/json.h>
 #include <ncurses.h>
 #include <png.h>
+#include "vendor/civetweb/civetweb.h" /* vendored embeddable HTTP server, see vendor/civetweb/LICENSE.md */
 
 #include <errno.h>
 #include <locale.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,6 +146,12 @@ static int mirror_idx = 0;
 #define SERVER_PORT 443
 #define SERVER_PATH "/"
 
+/* Web server mode (--serve) tunables -- see the "web server mode" section. */
+#define DEFAULT_WEB_PORT 8080
+#define DEFAULT_WEBROOT "webroot"
+#define WEB_TILE_MAX_ZOOM 19 /* standard OSM slippy-map zoom ceiling */
+#define SSE_RING_SIZE MAX_MARKS /* backlog kept for newly-connecting browsers */
+
 enum { CP_POS = 1, CP_NEG, CP_HOME, CP_GRID, CP_OK, CP_WARN, CP_ERR };
 
 /* ---------- Global state -------------------------------------------------*/
@@ -143,6 +161,20 @@ static struct lws *client_wsi = NULL;
 static time_t reconnect_at = 0;
 
 static int use_color;
+
+/* Web server mode (--serve): when set, main() skips ncurses entirely and
+ * runs an embedded HTTP server instead (see "web server mode" below). The
+ * strike decoder and websocket plumbing above are unchanged either way. */
+static int serve_mode = 0;
+static int web_port = DEFAULT_WEB_PORT;
+static const char *webroot_dir = DEFAULT_WEBROOT;
+
+/* Guards every field below that a web-server worker thread can touch
+ * concurrently with the main thread: marks[]/mark_next/mark_filled/
+ * total_strikes, and conn_state/status_msg. In ncurses-only mode there's
+ * only ever one thread touching them, so this is uncontended overhead --
+ * simpler to hold it unconditionally than to fork the logic in two. */
+static pthread_mutex_t data_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Map area: an aspect-corrected sub-rectangle of the screen, letterboxed
  * (centered) within the space left after the three status/legend rows. */
@@ -339,10 +371,25 @@ static int fetch_tile_to_cache(const char *url, const char *path) {
 
     int ok = (res == CURLE_OK && http_code == 200 && buf.len > 0);
     if (ok) {
-        FILE *f = fopen(path, "wb");
+        /* Write to a per-thread temp file and rename() into place, rather
+         * than writing `path` directly: in --serve mode, concurrent browser
+         * requests for a tile nobody's fetched yet can race here (each on
+         * its own civetweb worker thread), and an interleaved direct write
+         * would leave a corrupt cache entry that cache_is_fresh() would
+         * then keep serving for up to TILE_CACHE_MAX_AGE_SEC. rename() is
+         * atomic, so the last writer simply wins with a complete file. */
+        char tmp_path[450];
+        snprintf(tmp_path, sizeof tmp_path, "%s.tmp-%lx", path, (unsigned long)pthread_self());
+        FILE *f = fopen(tmp_path, "wb");
         if (f) {
-            fwrite(buf.data, 1, buf.len, f);
+            size_t written = fwrite(buf.data, 1, buf.len, f);
             fclose(f);
+            if (written == buf.len && rename(tmp_path, path) == 0) {
+                ok = 1;
+            } else {
+                remove(tmp_path);
+                ok = 0;
+            }
         } else {
             ok = 0;
         }
@@ -677,6 +724,12 @@ static char *lzw_decode(const unsigned char *in, size_t inlen) {
     return (char *)out;
 }
 
+/* Forward declarations: defined in the "web server mode" section below,
+ * called from handle_strike_json() and callback_blitzortung() above the
+ * point they're needed. Both are no-ops unless --serve is active. */
+static void sse_push_strike(double lat, double lon, int pol, time_t seen_at);
+static void sse_push_status(void);
+
 /* ---------- strike handling --------------------------------------------*/
 
 static void handle_strike_json(const unsigned char *raw, size_t rawlen) {
@@ -714,26 +767,34 @@ static void handle_strike_json(const unsigned char *raw, size_t rawlen) {
         return;
     }
 
+    time_t seen_at = time(NULL);
+    pthread_mutex_lock(&data_mutex);
     StrikeMark *m = &marks[mark_next];
     m->lat = lat;
     m->lon = lon;
     m->pol = pol;
-    m->seen_at = time(NULL);
+    m->seen_at = seen_at;
     mark_next = (mark_next + 1) % MAX_MARKS;
     if (mark_next == 0) mark_filled = 1;
     total_strikes++;
+    long strike_no = total_strikes;
+    pthread_mutex_unlock(&data_mutex);
+
     if (debug_log) {
-        fprintf(debug_log, "STRIKE #%ld lat=%.4f lon=%.4f pol=%d\n", total_strikes, lat, lon, pol);
+        fprintf(debug_log, "STRIKE #%ld lat=%.4f lon=%.4f pol=%d\n", strike_no, lat, lon, pol);
         fflush(debug_log);
     }
+    sse_push_strike(lat, lon, pol, seen_at); /* no-op unless --serve */
 
     if (have_home) {
         double dist = haversine_km(home_lat, home_lon, lat, lon);
         if (dist <= alert_radius_km) {
-            beep();
+            if (!serve_mode) beep(); /* ncurses isn't initialized in web mode */
+            pthread_mutex_lock(&data_mutex);
             conn_state = CONN_WARN;
             snprintf(status_msg, sizeof status_msg,
                      "*** NEARBY STRIKE %.1fkm at %.2f,%.2f ***", dist, lat, lon);
+            pthread_mutex_unlock(&data_mutex);
         }
     }
 }
@@ -746,8 +807,11 @@ static int callback_blitzortung(struct lws *wsi, enum lws_callback_reasons reaso
 
     switch (reason) {
     case LWS_CALLBACK_CLIENT_ESTABLISHED:
+        pthread_mutex_lock(&data_mutex);
         conn_state = CONN_OK;
         snprintf(status_msg, sizeof status_msg, "connected: %s", MIRRORS[mirror_idx]);
+        pthread_mutex_unlock(&data_mutex);
+        sse_push_status();
         if (debug_log) {
             fprintf(debug_log, "ESTABLISHED: %s\n", MIRRORS[mirror_idx]);
             fflush(debug_log);
@@ -781,9 +845,12 @@ static int callback_blitzortung(struct lws *wsi, enum lws_callback_reasons reaso
         break;
 
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+        pthread_mutex_lock(&data_mutex);
         conn_state = CONN_ERR;
         snprintf(status_msg, sizeof status_msg, "connection error on %s: %.100s",
                  MIRRORS[mirror_idx], in ? (char *)in : "(unknown)");
+        pthread_mutex_unlock(&data_mutex);
+        sse_push_status();
         if (debug_log) {
             fprintf(debug_log, "CONNECTION_ERROR: %s\n", status_msg);
             fflush(debug_log);
@@ -793,8 +860,11 @@ static int callback_blitzortung(struct lws *wsi, enum lws_callback_reasons reaso
         break;
 
     case LWS_CALLBACK_CLIENT_CLOSED:
+        pthread_mutex_lock(&data_mutex);
         conn_state = CONN_WARN;
         snprintf(status_msg, sizeof status_msg, "connection to %s closed", MIRRORS[mirror_idx]);
+        pthread_mutex_unlock(&data_mutex);
+        sse_push_status();
         if (debug_log) {
             fprintf(debug_log, "CLOSED: %s\n", status_msg);
             fflush(debug_log);
@@ -808,6 +878,14 @@ static int callback_blitzortung(struct lws *wsi, enum lws_callback_reasons reaso
     }
     return 0;
 }
+
+/* Older libwebsockets (e.g. 4.1.x, as still shipped by some distros'
+ * -dev packages) doesn't define this terminator macro; {0} zero-initializes
+ * every field of struct lws_protocols regardless of how many that
+ * particular version has, so it's a portable stand-in either way. */
+#ifndef LWS_PROTOCOL_LIST_TERM
+#define LWS_PROTOCOL_LIST_TERM {0}
+#endif
 
 static const struct lws_protocols protocols[] = {
     {"blitzortung", callback_blitzortung, 0, 65536, 0, NULL, 0},
@@ -838,6 +916,272 @@ static struct lws *connect_client(struct lws_context *context) {
     ccinfo.local_protocol_name = protocols[0].name;
     ccinfo.ssl_connection = LCCSCF_USE_SSL;
     return lws_client_connect_via_info(&ccinfo);
+}
+
+/* ---------- web server mode (--serve) -------------------------------------
+ * An alternate frontend to the same strike decoder above: instead of an
+ * ncurses map, main() (in serve mode) starts an embedded HTTP server
+ * (civetweb, vendored under vendor/civetweb/ -- see that directory's
+ * LICENSE.md) that serves:
+ *
+ *   GET  /                  static Leaflet page from --webroot (civetweb's
+ *                            own document-root static file handler; no
+ *                            custom code here)
+ *   GET  /tiles/Z/X/Y.png   OSM tile cache/proxy -- reuses get_tile_cache_path()/
+ *                            cache_is_fresh()/fetch_tile_to_cache() from the
+ *                            ncurses map background above verbatim; unlike
+ *                            that mosaic, tiles are cached individually and
+ *                            fetched on demand as the browser pans/zooms.
+ *   GET  /api/status        one-shot JSON connection/strike-count snapshot
+ *   GET  /api/strikes       JSON array of recently-seen strikes (replayed
+ *                            from the SSE ring below), so a freshly loaded
+ *                            page doesn't start with an empty map
+ *   GET  /api/stream        text/event-stream of live "strike"/"status"
+ *                            JSON objects as they happen
+ *
+ * civetweb runs its own internal worker-thread pool for these handlers,
+ * concurrently with the main thread's lws_service() loop -- hence
+ * data_mutex above, and the small ring buffer + condvar below, rather than
+ * the single-threaded assumptions the ncurses code can get away with. */
+
+/* Ring of recent strike/status JSON blobs (each a serialized object with a
+ * "type" field), broadcast to every open /api/stream connection and
+ * replayed for /api/strikes and /api/status. Sized like the ncurses marks[]
+ * ring since both bound "how far back can a client catch up". */
+static char *sse_ring[SSE_RING_SIZE];
+static long sse_seq = 0; /* total messages ever pushed */
+static pthread_mutex_t sse_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sse_cond = PTHREAD_COND_INITIALIZER;
+
+static void sse_ring_push(const char *json) {
+    pthread_mutex_lock(&sse_mutex);
+    char **slot = &sse_ring[sse_seq % SSE_RING_SIZE];
+    free(*slot);
+    *slot = strdup(json);
+    sse_seq++;
+    pthread_cond_broadcast(&sse_cond);
+    pthread_mutex_unlock(&sse_mutex);
+}
+
+/* Snapshot of connection/strike-count state as a malloc'd compact JSON
+ * string (caller frees). Used both for GET /api/status and as the body of
+ * periodic "status" events pushed into the SSE ring. */
+static long count_recent_strikes(time_t now) {
+    pthread_mutex_lock(&data_mutex);
+    int start = mark_filled ? mark_next : 0;
+    int count = mark_filled ? MAX_MARKS : mark_next;
+    long recent = 0;
+    for (int i = 0; i < count; i++) {
+        StrikeMark *m = &marks[(start + i) % MAX_MARKS];
+        if (difftime(now, m->seen_at) <= 60) recent++;
+    }
+    pthread_mutex_unlock(&data_mutex);
+    return recent;
+}
+
+static char *build_status_json(void) {
+    long recent60 = count_recent_strikes(time(NULL));
+
+    pthread_mutex_lock(&data_mutex);
+    long total = total_strikes;
+    int state = conn_state;
+    char msg[sizeof status_msg];
+    memcpy(msg, status_msg, sizeof msg);
+    pthread_mutex_unlock(&data_mutex);
+
+    const char *state_str = state == CONN_OK     ? "ok"
+                             : state == CONN_WARN ? "warn"
+                             : state == CONN_ERR  ? "err"
+                                                   : "connecting";
+
+    struct json_object *j = json_object_new_object();
+    json_object_object_add(j, "type", json_object_new_string("status"));
+    json_object_object_add(j, "total", json_object_new_int64(total));
+    json_object_object_add(j, "recent60", json_object_new_int64(recent60));
+    json_object_object_add(j, "state", json_object_new_string(state_str));
+    json_object_object_add(j, "msg", json_object_new_string(msg));
+    if (have_home) {
+        json_object_object_add(j, "home_lat", json_object_new_double(home_lat));
+        json_object_object_add(j, "home_lon", json_object_new_double(home_lon));
+        json_object_object_add(j, "home_radius_km", json_object_new_double(alert_radius_km));
+    }
+    char *out = strdup(json_object_to_json_string_ext(j, JSON_C_TO_STRING_PLAIN));
+    json_object_put(j);
+    return out;
+}
+
+static void sse_push_strike(double lat, double lon, int pol, time_t seen_at) {
+    if (!serve_mode) return;
+    struct json_object *j = json_object_new_object();
+    json_object_object_add(j, "type", json_object_new_string("strike"));
+    json_object_object_add(j, "lat", json_object_new_double(lat));
+    json_object_object_add(j, "lon", json_object_new_double(lon));
+    json_object_object_add(j, "pol", json_object_new_int(pol));
+    json_object_object_add(j, "t", json_object_new_int64((int64_t)seen_at));
+    sse_ring_push(json_object_to_json_string_ext(j, JSON_C_TO_STRING_PLAIN));
+    json_object_put(j);
+}
+
+static void sse_push_status(void) {
+    if (!serve_mode) return;
+    char *json = build_status_json();
+    if (json) {
+        sse_ring_push(json);
+        free(json);
+    }
+}
+
+/* GET /tiles/Z/X/Y.png -- serves a cached tile, fetching it from
+ * OpenStreetMap first if the cache is missing or stale. Deliberately thin:
+ * all the caching/fetch logic is shared with the ncurses map background
+ * (see get_tile_cache_path() et al. above), so this only adds bounds
+ * checking and handing the resulting file to civetweb. Unlike the ncurses
+ * mosaic, there's no decode step -- the cached PNG bytes go straight to the
+ * browser, which decodes them itself. */
+static int tiles_handler(struct mg_connection *conn, void *cbdata) {
+    (void)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    int z, x, y;
+    if (!ri || !ri->local_uri || sscanf(ri->local_uri, "/tiles/%d/%d/%d.png", &z, &x, &y) != 3) {
+        mg_send_http_error(conn, 400, "bad tile path, want /tiles/Z/X/Y.png");
+        return 400;
+    }
+    if (z < 0 || z > WEB_TILE_MAX_ZOOM) {
+        mg_send_http_error(conn, 400, "zoom out of range");
+        return 400;
+    }
+    long side = 1L << z;
+    if (x < 0 || y < 0 || x >= side || y >= side) {
+        mg_send_http_error(conn, 400, "tile x/y out of range for zoom");
+        return 400;
+    }
+
+    char path[420];
+    get_tile_cache_path(z, x, y, path, sizeof path);
+
+    if (!cache_is_fresh(path)) {
+        char url[160];
+        snprintf(url, sizeof url, "https://tile.openstreetmap.org/%d/%d/%d.png", z, x, y);
+        if (!fetch_tile_to_cache(url, path)) {
+            /* an older cached copy may still be usable -- fall through and
+             * let the stat() below decide */
+        }
+    }
+
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        mg_send_http_error(conn, 502, "tile unavailable (fetch failed and nothing cached)");
+        return 502;
+    }
+    mg_send_file(conn, path);
+    return 200;
+}
+
+/* GET /api/status -- one-shot snapshot, for a page's initial load. */
+static int api_status_handler(struct mg_connection *conn, void *cbdata) {
+    (void)cbdata;
+    char *json = build_status_json();
+    if (!json) {
+        mg_send_http_error(conn, 500, "out of memory");
+        return 500;
+    }
+    size_t len = strlen(json);
+    mg_send_http_ok(conn, "application/json", (long long)len);
+    mg_write(conn, json, len);
+    free(json);
+    return 200;
+}
+
+/* GET /api/strikes -- JSON array of strikes currently in the SSE ring
+ * (i.e. up to the last SSE_RING_SIZE seen), for seeding a freshly loaded
+ * page before the live /api/stream catches up. Status entries mixed into
+ * the same ring are skipped. */
+static int api_strikes_handler(struct mg_connection *conn, void *cbdata) {
+    (void)cbdata;
+
+    pthread_mutex_lock(&sse_mutex);
+    long cur = sse_seq;
+    long start = (cur > SSE_RING_SIZE) ? cur - SSE_RING_SIZE : 0;
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    buf[len++] = '[';
+    int first = 1;
+    for (long i = start; i < cur; i++) {
+        const char *msg = sse_ring[i % SSE_RING_SIZE];
+        if (!msg || strstr(msg, "\"type\":\"strike\"") == NULL) continue;
+        size_t mlen = strlen(msg);
+        if (len + mlen + 4 > cap) {
+            cap = (len + mlen + 4) * 2;
+            buf = realloc(buf, cap);
+        }
+        if (!first) buf[len++] = ',';
+        memcpy(buf + len, msg, mlen);
+        len += mlen;
+        first = 0;
+    }
+    buf[len++] = ']';
+    pthread_mutex_unlock(&sse_mutex);
+
+    mg_send_http_ok(conn, "application/json", (long long)len);
+    mg_write(conn, buf, len);
+    free(buf);
+    return 200;
+}
+
+/* GET /api/stream -- Server-Sent Events. Sent as chunked transfer-encoding
+ * (mg_send_http_ok's content_length=-1) so it works as a well-formed
+ * HTTP/1.1 response of unknown/unbounded length through any intermediary,
+ * not just a direct connection. Blocks on sse_cond until new data lands in
+ * the ring or a 3s keepalive timeout elapses (SSE clients/proxies expect
+ * *something* periodically); exits when a write fails (client gone) or the
+ * process is shutting down. */
+static int api_stream_handler(struct mg_connection *conn, void *cbdata) {
+    (void)cbdata;
+    mg_send_http_ok(conn, "text/event-stream; charset=utf-8", -1);
+
+    pthread_mutex_lock(&sse_mutex);
+    long last_seen = sse_seq;
+    pthread_mutex_unlock(&sse_mutex);
+
+    while (!interrupted) {
+        pthread_mutex_lock(&sse_mutex);
+        if (last_seen == sse_seq) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 3;
+            pthread_cond_timedwait(&sse_cond, &sse_mutex, &ts);
+        }
+        long cur = sse_seq;
+        pthread_mutex_unlock(&sse_mutex);
+        if (interrupted) break;
+
+        if (cur == last_seen) {
+            static const char ka[] = ": keepalive\n\n";
+            if (mg_send_chunk(conn, ka, (unsigned)(sizeof(ka) - 1)) <= 0) break;
+            continue;
+        }
+
+        long start = (cur - last_seen > SSE_RING_SIZE) ? cur - SSE_RING_SIZE : last_seen;
+        int fail = 0;
+        for (long i = start; i < cur && !fail; i++) {
+            pthread_mutex_lock(&sse_mutex);
+            char *msg = sse_ring[i % SSE_RING_SIZE] ? strdup(sse_ring[i % SSE_RING_SIZE]) : NULL;
+            pthread_mutex_unlock(&sse_mutex);
+            if (!msg) continue;
+
+            size_t need = strlen(msg) + 8; /* "data: " + msg + "\n\n" */
+            char *chunk = malloc(need);
+            int n = snprintf(chunk, need, "data: %s\n\n", msg);
+            free(msg);
+            if (n > 0 && mg_send_chunk(conn, chunk, (unsigned)n) <= 0) fail = 1;
+            free(chunk);
+        }
+        if (fail) break;
+        last_seen = cur;
+    }
+
+    mg_send_chunk(conn, "", 0); /* terminate the chunked body */
+    return 200;
 }
 
 /* ---------- ncurses UI ---------------------------------------------------*/
@@ -1048,14 +1392,19 @@ static void draw(void) {
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "usage: %s [lat lon [radius_km]] [--flash=SEC] [--recent=SEC] [--fade=SEC] [--max-age=SEC] [--no-map]\n"
+            "       %s --serve [--port=N] [--webroot=DIR] [lat lon [radius_km]]\n"
             "  lat lon        mark a home location; alert on strikes within radius_km (default %.0f)\n"
-            "  --flash=SEC    bright '*' duration for a brand-new strike (default %d)\n"
-            "  --recent=SEC   bold 'o' duration right after the flash (default %d)\n"
-            "  --fade=SEC     normal '.' duration before dimming (default %d)\n"
-            "  --max-age=SEC  strikes older than this stop being drawn (default %d)\n"
-            "  --no-map       skip the OpenStreetMap tile background (grid only, no network fetch)\n",
-            prog, alert_radius_km, FLASH_AGE_DEFAULT, RECENT_AGE_DEFAULT, FADE_AGE_DEFAULT,
-            MAX_AGE_DEFAULT);
+            "  --flash=SEC    bright '*' duration for a brand-new strike (default %d, ncurses UI only)\n"
+            "  --recent=SEC   bold 'o' duration right after the flash (default %d, ncurses UI only)\n"
+            "  --fade=SEC     normal '.' duration before dimming (default %d, ncurses UI only)\n"
+            "  --max-age=SEC  strikes older than this stop being drawn (default %d, ncurses UI only)\n"
+            "  --no-map       skip the OpenStreetMap tile background (grid only, no network fetch;\n"
+            "                 ncurses UI only -- --serve always fetches tiles on demand, per-request)\n"
+            "  --serve        run headless and serve a zoomable web map instead of the ncurses UI\n"
+            "  --port=N       web server port for --serve (default %d)\n"
+            "  --webroot=DIR  static frontend files to serve for --serve (default \"%s\")\n",
+            prog, prog, alert_radius_km, FLASH_AGE_DEFAULT, RECENT_AGE_DEFAULT, FADE_AGE_DEFAULT,
+            MAX_AGE_DEFAULT, DEFAULT_WEB_PORT, DEFAULT_WEBROOT);
 }
 
 int main(int argc, char **argv) {
@@ -1075,6 +1424,12 @@ int main(int argc, char **argv) {
             max_age = atof(a + 10);
         } else if (strcmp(a, "--no-map") == 0) {
             no_map = 1;
+        } else if (strcmp(a, "--serve") == 0) {
+            serve_mode = 1;
+        } else if (strncmp(a, "--port=", 7) == 0) {
+            web_port = atoi(a + 7);
+        } else if (strncmp(a, "--webroot=", 10) == 0) {
+            webroot_dir = a + 10;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -1103,17 +1458,22 @@ int main(int argc, char **argv) {
     lws_set_log_level(0, NULL); /* keep lws's own logging off the ncurses screen */
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    if (!no_map) setup_map_tile(); /* prints its own progress/errors; never fatal */
+    /* Web mode fetches/caches tiles per-request as the browser pans/zooms
+     * (see tiles_handler()); the ncurses UI needs its whole-world mosaic
+     * built once up front instead. */
+    if (!no_map && !serve_mode) setup_map_tile(); /* prints its own progress/errors; never fatal */
 
-    initscr();
-    cbreak();
-    noecho();
-    curs_set(0);
-    keypad(stdscr, TRUE);
-    nodelay(stdscr, TRUE);
+    if (!serve_mode) {
+        initscr();
+        cbreak();
+        noecho();
+        curs_set(0);
+        keypad(stdscr, TRUE);
+        nodelay(stdscr, TRUE);
 
-    init_colors();
-    init_screen_dims(); /* also builds the map background, now that colors are up */
+        init_colors();
+        init_screen_dims(); /* also builds the map background, now that colors are up */
+    }
 
     struct lws_context_creation_info info;
     memset(&info, 0, sizeof info);
@@ -1123,21 +1483,48 @@ int main(int argc, char **argv) {
 
     struct lws_context *context = lws_create_context(&info);
     if (!context) {
-        endwin();
+        if (!serve_mode) endwin();
         fprintf(stderr, "lws_create_context failed\n");
         return 1;
     }
 
     client_wsi = connect_client(context);
     if (!client_wsi) {
-        endwin();
+        if (!serve_mode) endwin();
         fprintf(stderr, "initial connect failed\n");
         lws_context_destroy(context);
         return 1;
     }
 
+    struct mg_context *mg_ctx = NULL;
+    if (serve_mode) {
+        struct mg_callbacks callbacks;
+        memset(&callbacks, 0, sizeof callbacks);
+        char port_str[16];
+        snprintf(port_str, sizeof port_str, "%d", web_port);
+        const char *options[] = {"document_root", webroot_dir, "listening_ports",
+                                  port_str,        "num_threads", "16",
+                                  "enable_directory_listing", "no", NULL};
+        mg_ctx = mg_start(&callbacks, NULL, options);
+        if (!mg_ctx) {
+            fprintf(stderr, "lightning: failed to start web server on port %d (webroot=%s)\n", web_port,
+                    webroot_dir);
+            lws_context_destroy(context);
+            curl_global_cleanup();
+            return 1;
+        }
+        mg_set_request_handler(mg_ctx, "/tiles", tiles_handler, NULL);
+        mg_set_request_handler(mg_ctx, "/api/stream", api_stream_handler, NULL);
+        mg_set_request_handler(mg_ctx, "/api/strikes", api_strikes_handler, NULL);
+        mg_set_request_handler(mg_ctx, "/api/status", api_status_handler, NULL);
+        fprintf(stderr, "lightning: serving http://0.0.0.0:%d/ (webroot=%s)\n", web_port, webroot_dir);
+    }
+
+    time_t last_status_push = 0;
     while (!interrupted) {
-        lws_service(context, 0); /* non-blocking poll of the websocket */
+        lws_service(context, serve_mode ? 100 : 0); /* poll the websocket; blocking is fine in
+                                                       * serve mode since nothing else needs the
+                                                       * main thread's attention between polls */
 
         if (!client_wsi && !interrupted) {
             time_t now = time(NULL);
@@ -1147,6 +1534,15 @@ int main(int argc, char **argv) {
                 client_wsi = connect_client(context);
                 reconnect_at = 0;
             }
+        }
+
+        if (serve_mode) {
+            time_t now = time(NULL);
+            if (now != last_status_push) { /* ~1/sec heartbeat so recent60 keeps updating */
+                sse_push_status();
+                last_status_push = now;
+            }
+            continue;
         }
 
         int ch;
@@ -1168,7 +1564,8 @@ int main(int argc, char **argv) {
         napms(TICK_MS);
     }
 
-    endwin();
+    if (mg_ctx) mg_stop(mg_ctx);
+    if (!serve_mode) endwin();
     lws_context_destroy(context);
     curl_global_cleanup();
     free(rxbuf);
