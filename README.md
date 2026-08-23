@@ -6,10 +6,7 @@ network over a WebSocket and plots strikes as they happen on a full-screen
 ncurses map, with a real [OpenStreetMap](https://www.openstreetmap.org/)
 coastline background so you can actually tell where they are.
 
-```
- connecting...
- strikes:1042   last60s:37   home:40.71,-74.01 r=100km   q:quit
-```
+![lightning running in a terminal, showing a world map with strike markers](screenshot.png)
 
 ## Features
 
